@@ -28,17 +28,13 @@ resource "aws_launch_template" "app" {
     }
   }
 
-  user_data = base64encode(<<-EOF
-    #!/bin/bash
-    dnf install -y nginx
-
-    systemctl enable nginx
-    systemctl start nginx
-
-    echo "<h1>Highly Available AWS Application</h1>" > /usr/share/nginx/html/index.html
-    echo "ok" > /usr/share/nginx/html/health
-  EOF
-  )
+    user_data = base64encode(templatefile("${path.module}/user_data.sh.tpl", {
+    app_py        = file("${path.module}/app/app.py")
+    db_host       = var.db_host
+    db_name       = var.db_name
+    db_secret_arn = var.db_secret_arn
+    aws_region    = var.aws_region
+  }))
 
   tag_specifications {
     resource_type = "instance"

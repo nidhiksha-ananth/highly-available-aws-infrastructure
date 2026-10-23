@@ -109,3 +109,13 @@ module "audit" {
   project_name = var.project_name
   environment  = var.environment
 }
+
+module "iam" {
+  enable_db_access = true
+  db_secret_arn    = module.rds.master_user_secret_arn
+}
+
+module "ec2" {
+  db_host       = module.rds.address
+  db_secret_arn = module.rds.master_user_secret_arn
+}
