@@ -30,24 +30,24 @@ variable "app_security_group_id" {
 
 variable "db_host" {
   description = "Database hostname."
-  type = string
-  default = ""
+  type        = string
+  default     = ""
 }
 
 variable "db_name" {
   description = "Database name."
-  type = string
-  default = "appdb"
+  type        = string
+  default     = "appdb"
 }
 
 variable "db_secret_arn" {
   description = "ARN of the Secrets Manager Secret with the database credentials."
-  type = string
-  default = ""
+  type        = string
+  default     = ""
 }
 
 variable "aws_region" {
   description = "AWS region, used by the app to reach Secrets Manager."
-  type = string
-  default = "ap-south-1"
+  type        = string
+  default     = "ap-south-1"
 }

@@ -40,6 +40,9 @@ module "iam" {
 
   project_name = var.project_name
   environment  = var.environment
+
+  enable_db_access = true
+  db_secret_arn    = module.rds.master_user_secret_arn
 }
 
 module "ec2" {
@@ -51,6 +54,9 @@ module "ec2" {
   instance_type             = var.instance_type
   iam_instance_profile_name = module.iam.ec2_instance_profile_name
   app_security_group_id     = module.security_groups.app_security_group_id
+
+  db_host       = module.rds.address
+  db_secret_arn = module.rds.master_user_secret_arn
 }
 
 module "alb" {
@@ -108,14 +114,4 @@ module "audit" {
 
   project_name = var.project_name
   environment  = var.environment
-}
-
-module "iam" {
-  enable_db_access = true
-  db_secret_arn    = module.rds.master_user_secret_arn
-}
-
-module "ec2" {
-  db_host       = module.rds.address
-  db_secret_arn = module.rds.master_user_secret_arn
 }

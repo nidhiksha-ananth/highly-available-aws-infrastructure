@@ -9,11 +9,11 @@ variable "environment" {
 }
 
 variable "enable_db_access" {
-  type = bool
+  type    = bool
   default = false
 }
 
 variable "db_secret_arn" {
-  type = string
+  type    = string
   default = ""
 }

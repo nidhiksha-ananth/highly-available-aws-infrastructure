@@ -24,11 +24,11 @@ resource "aws_launch_template" "app" {
     ebs {
       volume_size = 20
       volume_type = "gp3"
-      encrypted = true
+      encrypted   = true
     }
   }
 
-    user_data = base64encode(templatefile("${path.module}/user_data.sh.tpl", {
+  user_data = base64encode(templatefile("${path.module}/user_data.sh.tpl", {
     app_py        = file("${path.module}/app/app.py")
     db_host       = var.db_host
     db_name       = var.db_name

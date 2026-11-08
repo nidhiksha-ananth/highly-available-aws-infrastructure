@@ -6,7 +6,7 @@ resource "aws_autoscaling_group" "app" {
   max_size         = var.max_size
 
   vpc_zone_identifier = var.private_app_subnet_ids
-  target_group_arns = [var.target_group_arn]
+  target_group_arns   = [var.target_group_arn]
 
   launch_template {
     id      = var.launch_template_id
