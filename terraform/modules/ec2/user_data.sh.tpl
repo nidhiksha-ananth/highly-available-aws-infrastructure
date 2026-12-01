@@ -6,7 +6,7 @@ exec > >(tee /var/log/user-data.log) 2>&1
 
 # --- Packages -------------------------------------------------------------
 dnf install -y nginx python3 python3-pip
-pip3 install --no-cache-dir flask gunicorn psycopg2-binary boto3
+pip3 install --no-cache-dir flask gunicorn pymysql cryptography boto3
 
 # --- Application ----------------------------------------------------------
 useradd --system --no-create-home --shell /sbin/nologin app || true
@@ -16,13 +16,19 @@ cat > /opt/app/app.py << 'PYEOF'
 ${app_py}
 PYEOF
 
+# Amazon RDS certificate bundle, so the app can verify the database server over TLS.
+# If the download fails the app still starts (and /health still passes); /db-check will report the error.
+curl -fsSL -o /opt/app/global-bundle.pem https://truststore.pki.rds.amazonaws.com/global/global-bundle.pem || echo "CA bundle download failed"
+chmod 644 /opt/app/global-bundle.pem || true
+
 # Configuration for the app. There is no password here: the app reads it from
 # Secrets Manager at runtime using the instance's IAM role.
 cat > /etc/app.env << 'ENVEOF'
 DB_HOST=${db_host}
-DB_PORT=5432
+DB_PORT=3306
 DB_NAME=${db_name}
 DB_SECRET_ARN=${db_secret_arn}
+DB_CA_BUNDLE=/opt/app/global-bundle.pem
 AWS_DEFAULT_REGION=${aws_region}
 ENVEOF
 chown root:app /etc/app.env

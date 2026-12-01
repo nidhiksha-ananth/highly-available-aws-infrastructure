@@ -12,8 +12,8 @@ resource "aws_db_instance" "this" {
   allocated_storage = 20
   storage_type      = "gp3"
   storage_encrypted = true
-  engine            = "postgres"
-  engine_version    = "16"
+  engine            = "mysql"
+  engine_version    = "8.4"
   instance_class    = "db.t3.micro"
   db_name           = "appdb"
   username          = "appuser"

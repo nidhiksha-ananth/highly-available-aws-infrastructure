@@ -1,4 +1,4 @@
-"""Small notes API that proves the three-tier path: ALB -> app server -> PostgreSQL.
+"""Small notes API that proves the three-tier path: ALB -> app server -> MySQL.
 
 Endpoints
   GET  /          HTML page showing which instance answered and whether a database is configured
@@ -13,7 +13,8 @@ If DB_HOST or DB_SECRET_ARN is empty (database switched off), the database endpo
 return 503 and /health still returns 200.
 
 The database password is never in the code or the instance configuration. It is read
-from AWS Secrets Manager at runtime using the instance's IAM role.
+from AWS Secrets Manager at runtime using the instance's IAM role. The connection uses
+TLS and verifies the server certificate against the Amazon RDS CA bundle.
 """
 import json
 import os
@@ -21,15 +22,16 @@ import urllib.request
 from html import escape
 
 import boto3
-import psycopg2
+import pymysql
 from flask import Flask, Response, jsonify, request
 
 app = Flask(__name__)
 
 DB_HOST = os.environ.get("DB_HOST", "")
-DB_PORT = int(os.environ.get("DB_PORT", "5432"))
+DB_PORT = int(os.environ.get("DB_PORT", "3306"))
 DB_NAME = os.environ.get("DB_NAME", "appdb")
 DB_SECRET_ARN = os.environ.get("DB_SECRET_ARN", "")
+DB_CA_BUNDLE = os.environ.get("DB_CA_BUNDLE", "/opt/app/global-bundle.pem")
 REGION = os.environ.get("AWS_DEFAULT_REGION", "ap-south-1")
 
 _credentials = None
@@ -78,16 +80,18 @@ def connect():
     for attempt in (1, 2):
         creds = get_credentials()
         try:
-            return psycopg2.connect(
+            return pymysql.connect(
                 host=DB_HOST,
                 port=DB_PORT,
-                dbname=DB_NAME,
+                database=DB_NAME,
                 user=creds["username"],
                 password=creds["password"],
-                sslmode="require",
+                ssl_ca=DB_CA_BUNDLE,
+                ssl_verify_cert=True,
+                ssl_verify_identity=True,
                 connect_timeout=5,
             )
-        except psycopg2.OperationalError:
+        except pymysql.err.OperationalError:
             if attempt == 2:
                 raise
             _credentials = None
@@ -144,9 +148,9 @@ def notes():
     try:
         run(
             "CREATE TABLE IF NOT EXISTS notes ("
-            "id SERIAL PRIMARY KEY, "
-            "body TEXT NOT NULL, "
-            "created_at TIMESTAMPTZ NOT NULL DEFAULT now())"
+            "id INT AUTO_INCREMENT PRIMARY KEY, "
+            "body VARCHAR(200) NOT NULL, "
+            "created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP)"
         )
         if request.method == "POST":
             data = request.get_json(silent=True) or {}

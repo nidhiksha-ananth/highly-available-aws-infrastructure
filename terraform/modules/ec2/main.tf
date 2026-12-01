@@ -28,13 +28,13 @@ resource "aws_launch_template" "app" {
     }
   }
 
-  user_data = base64encode(templatefile("${path.module}/user_data.sh.tpl", {
+  user_data = base64encode(replace(templatefile("${path.module}/user_data.sh.tpl", {
     app_py        = file("${path.module}/app/app.py")
     db_host       = var.db_host
     db_name       = var.db_name
     db_secret_arn = var.db_secret_arn
     aws_region    = var.aws_region
-  }))
+  }), "\r", ""))
 
   tag_specifications {
     resource_type = "instance"
