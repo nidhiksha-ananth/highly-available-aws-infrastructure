@@ -1,735 +1,366 @@
-# Highly Available AWS Infrastructure with Terraform
+# Highly Available Three-Tier Infrastructure on AWS (Terraform)
 
-I built this project to get hands-on experience designing and managing AWS infrastructure with Terraform.
+A three-tier AWS environment built with Terraform: a public load balancer, application servers in private subnets that scale automatically across two Availability Zones, and a private PostgreSQL database. Deployments run through GitHub Actions with a manual approval step, and the pipeline authenticates to AWS with OIDC instead of stored access keys.
 
-The main focus was on building an application environment where the application servers are private, traffic comes through a load balancer, the database is isolated from the internet, and the infrastructure can be recreated through code.
-
-I also wanted to understand how Terraform, AWS networking, IAM, Auto Scaling, monitoring, remote state, and CI/CD fit together.
+I built it to learn how AWS networking, IAM, Auto Scaling, and CI/CD fit together, and to practise diagnosing failures. The application is a simple Nginx page on purpose. The focus is the infrastructure around it.
 
 ---
 
 ## Architecture
 
-```text
-                              Internet
-                                  |
-                                  v
-                         +----------------+
-                         |      ALB       |
-                         |  Public Subnets|
-                         +-------+--------+
-                                 |
-                    +------------+------------+
-                    |                         |
-                    v                         v
-             +-------------+           +-------------+
-             | EC2 / ASG   |           | EC2 / ASG   |
-             | Private AZ1 |           | Private AZ2 |
-             +------+------+           +------+------+
-                    |                         |
-                    +------------+------------+
-                                 |
-                                 v
-                         +----------------+
-                         | RDS PostgreSQL |
-                         | Private DB     |
-                         +----------------+
-
-                    NAT Gateway per AZ
-              for private application outbound traffic
+```mermaid
+flowchart TB
+    Internet([Internet]) --> IGW[Internet gateway]
+    IGW --> ALB[Application Load Balancer<br/>public subnets, 2 AZs]
+    ALB --> EC2A[EC2 instance<br/>private app subnet, AZ a]
+    ALB --> EC2B[EC2 instance<br/>private app subnet, AZ b]
+    EC2A --> RDS[(RDS PostgreSQL<br/>private DB subnets)]
+    EC2B --> RDS
+    EC2A -. outbound only .-> NAT[NAT gateways<br/>one per AZ]
+    EC2B -. outbound only .-> NAT
+    NAT --> IGW
 ```
 
-The Application Load Balancer is deployed across two Availability Zones.
+| Tier | Component | Subnets |
+|---|---|---|
+| Web | Application Load Balancer (HTTP) | Public, 2 AZs |
+| Application | EC2 instances in an Auto Scaling group | Private app, 2 AZs |
+| Data | RDS PostgreSQL, Multi-AZ | Private DB, 2 AZs |
 
-The EC2 Auto Scaling Group runs instances in private application subnets across the two Availability Zones.
+Region: `ap-south-1`.
 
-The RDS database is placed in private database subnets and is not publicly accessible.
+## AWS services used
+
+VPC, subnets and route tables, Internet Gateway, NAT Gateway, Application Load Balancer, EC2, Auto Scaling, RDS PostgreSQL, IAM, Secrets Manager, CloudWatch, CloudTrail, S3, Systems Manager (Session Manager), GitHub Actions with OIDC.
 
 ---
 
-## AWS Services Used
+## Network design
 
-* Amazon VPC
-* Public and private subnets
-* Internet Gateway
-* NAT Gateway
-* Application Load Balancer
-* EC2
-* EC2 Auto Scaling
-* Amazon RDS PostgreSQL
-* IAM
-* CloudWatch
-* Amazon S3
-* GitHub Actions
-* GitHub OIDC
+| Subnet tier | CIDRs | Purpose |
+|---|---|---|
+| VPC | `10.0.0.0/16` | |
+| Public | `10.0.1.0/24`, `10.0.2.0/24` | Load balancer and NAT gateways |
+| Private app | `10.0.11.0/24`, `10.0.12.0/24` | Application servers, no public IPs |
+| Private DB | `10.0.21.0/24`, `10.0.22.0/24` | Database, no route to the internet |
+
+- Public subnets route `0.0.0.0/0` to the internet gateway.
+- Private app subnets route `0.0.0.0/0` to a NAT gateway in their AZ, so servers can download packages but nothing on the internet can start a connection to them.
+- The DB subnets have no internet route.
+
+## Traffic flow
+
+```text
+Internet -> ALB (80) -> EC2 instances (80) -> RDS PostgreSQL (5432)
+```
+
+Neither the EC2 instances nor the database are reachable from the internet.
+
+## Security groups
+
+One group per tier, chained by reference instead of IP range, so the rules keep working when instances are replaced or scaled.
+
+| Group | Inbound |
+|---|---|
+| ALB | HTTP 80 and HTTPS 443 from `0.0.0.0/0` |
+| Application | HTTP 80 from the ALB group only |
+| Database | PostgreSQL 5432 from the application group only |
+
+Port 22 is not open in any group. Servers are administered through SSM Session Manager.
 
 ---
 
-## Network Design
+## Compute: EC2 and Auto Scaling
 
-The VPC uses:
+- Launch template: `t3.micro`, Amazon Linux, Nginx installed through user data, IMDSv2 required (`http_tokens = required`), instance tags.
+- Auto Scaling group: min 2, desired 2, max 4, spread across the two private app subnets.
+- Target tracking on average CPU at 50%.
+- **Health check type: `ELB`** with a 300-second grace period, so the group replaces instances that fail the load balancer's health check. With the default `EC2` type, an application that has crashed on a running machine would never be replaced.
+- Root volume is encrypted (`encrypted = true` in the launch template).
 
-```text
-VPC
-10.0.0.0/16
-```
+## Load balancer
 
-### Public subnets
+- The ALB listens on HTTP 80 and forwards to a target group.
+- The health check path is a dedicated `/health` endpoint (Nginx serves a static file) that expects HTTP 200.
 
-```text
-10.0.1.0/24
-10.0.2.0/24
-```
+## Database: RDS PostgreSQL
 
-Used by the Application Load Balancer.
+| Setting | Value |
+|---|---|
+| Engine | PostgreSQL 16, `db.t3.micro`, 20 GB gp3 |
+| Placement | Private DB subnet group across 2 AZs, not publicly accessible |
+| Multi-AZ | Enabled in the deployed environment, configurable through the `multi_az` variable |
+| Encryption | Storage encrypted |
+| Password | Managed by RDS and stored in Secrets Manager (`manage_master_user_password`), so it never appears in code or Terraform state |
+| Backups | 1-day retention, no final snapshot (dev settings) |
 
-### Private application subnets
+## IAM
 
-```text
-10.0.11.0/24
-10.0.12.0/24
-```
-
-Used by the EC2 Auto Scaling Group.
-
-### Private database subnets
-
-```text
-10.0.21.0/24
-10.0.22.0/24
-```
-
-Used by RDS.
-
-The application subnets have a NAT Gateway in each Availability Zone so that private EC2 instances can access the internet for outbound traffic without becoming publicly accessible.
-
-The database subnets do not have a direct route to the internet.
+- EC2 instances use an IAM role and instance profile with the CloudWatch agent and SSM managed policies. There are no access keys on any server.
+- The instance role has no RDS permissions. Calling the RDS API from inside an instance is refused, which is intended least privilege.
 
 ---
 
-## Traffic Flow
+## Audit logging
 
-The application traffic follows this path:
+A multi-region CloudTrail trail records API activity, with log file validation enabled. Logs are delivered to a private S3 bucket that has:
 
-```text
-Internet
-   |
-   | HTTP / HTTPS
-   v
- ALB
-   |
-   | HTTP : 80
-   v
- EC2 instances
-   |
-   | PostgreSQL : 5432
-   v
- RDS
-```
+- All public access blocked
+- Versioning and server-side encryption (SSE-S3)
+- A lifecycle rule that deletes logs after 30 days
+- A bucket policy that lets only CloudTrail write, and denies requests that do not use HTTPS
 
-There is no direct internet access to the EC2 instances or RDS.
+Delivery of log files to the bucket was confirmed after deployment.
+
+## Monitoring
+
+A CloudWatch alarm fires when average CPU stays above 70% for two 5-minute periods. It does not send notifications yet (see Planned).
 
 ---
 
-## Security Groups
-
-I separated the Security Groups based on the traffic flow.
-
-### ALB Security Group
-
-Allows:
-
-```text
-HTTP  80   from 0.0.0.0/0
-HTTPS 443  from 0.0.0.0/0
-```
-
-### Application Security Group
-
-Allows:
-
-```text
-HTTP 80 from the ALB Security Group
-```
-
-### Database Security Group
-
-Allows:
-
-```text
-PostgreSQL 5432 from the Application Security Group
-```
-
-This means the database doesn't need to allow traffic from the internet or from arbitrary IP addresses.
-
----
-
-## EC2 and Auto Scaling
-
-The EC2 instances are created using a Launch Template.
-
-The Launch Template uses Amazon Linux and installs Nginx through EC2 user data.
-
-The current development Auto Scaling configuration is:
-
-```text
-Minimum instances: 2
-Desired instances: 2
-Maximum instances: 4
-CPU target:        50%
-```
-
-The instances are distributed across the two private application subnets.
-
-I used target tracking based on average CPU utilization. When the workload increases, Auto Scaling can launch additional instances, and when demand decreases, it can scale back down.
-
----
-
-## Application Load Balancer
-
-The ALB is deployed in the public subnets.
-
-It forwards traffic to the EC2 instances through a target group.
-
-The target group performs health checks against:
-
-```text
-/
-```
-
-The ALB only sends traffic to healthy targets.
-
-This also helped me test the failure recovery behavior of the application tier.
-
----
-
-## High Availability Test
-
-I didn't want to rely only on Terraform successfully creating the resources, so I performed a basic failure test.
-
-Initially:
-
-```text
-ASG instances:   2
-Healthy targets: 2
-```
-
-I manually terminated one EC2 instance.
-
-During recovery, the Auto Scaling Group detected that the desired capacity was no longer available and started a replacement instance.
-
-The ALB continued serving traffic through the remaining healthy instance.
-
-After the replacement instance passed its health check:
-
-```text
-ASG instances:   2
-Healthy targets: 2
-```
-
-So the recovery flow was:
-
-```text
-EC2 failure
-    |
-    v
-ALB removes unhealthy target
-    |
-    v
-Remaining instance continues serving traffic
-    |
-    v
-ASG launches replacement
-    |
-    v
-Replacement passes health check
-    |
-    v
-2 healthy targets restored
-```
-
-This was a useful practical test because it demonstrated the interaction between the ALB health checks and Auto Scaling rather than just testing the individual resources separately.
-
----
-
-# RDS PostgreSQL
-
-The database runs inside private database subnets.
-
-Current development configuration:
-
-```text
-Engine:              PostgreSQL
-Database:            appdb
-Instance class:      db.t3.micro
-Storage:             20 GB gp3
-Publicly accessible: No
-```
-
-The RDS subnet group spans two Availability Zones.
-
-The current development RDS instance is configured as:
-
-```text
-Multi-AZ: No
-```
-
-I kept this configuration cost-conscious for the development environment.
-
-For a production environment, I would enable RDS Multi-AZ and use stronger backup and deletion settings.
-
----
-
-# IAM
-
-The EC2 instances use an IAM role rather than storing AWS credentials on the instance.
-
-The EC2 role is attached through an instance profile.
-
-The role includes the permissions required for CloudWatch Agent functionality.
-
-For GitHub Actions, I used GitHub OIDC instead of storing long-lived AWS access keys in GitHub.
-
-There are separate IAM roles for:
-
-```text
-Terraform CI
-Terraform Deployment
-```
-
-The CI role is used for Terraform initialization, validation, and planning.
-
-The deployment role is used for infrastructure changes.
-
-Separating these roles reduces the permissions available to the CI process and limits the blast radius if one role is compromised.
-
----
-
-# Terraform Structure
-
-I organized Terraform into reusable modules and separate environment directories.
+## Terraform structure
 
 ```text
 terraform/
-│
-├── environments/
-│   │
-│   ├── dev/
-│   │   ├── backend.tf
-│   │   ├── main.tf
-│   │   ├── providers.tf
-│   │   ├── variables.tf
-│   │   ├── outputs.tf
-│   │   ├── versions.tf
-│   │   └── terraform.tfvars.example
-│   │
-│   └── prod/
-│       └── ...
-│
-└── modules/
-    ├── vpc/
-    ├── security_groups/
-    ├── alb/
-    ├── ec2/
-    ├── autoscaling/
-    ├── rds/
-    ├── iam/
-    └── cloudwatch/
+â”œâ”€â”€ environments/
+â”‚   â”œâ”€â”€ dev/        backend.tf, main.tf, variables.tf, outputs.tf, ...
+â”‚   â””â”€â”€ prod/       structure only, not deployed
+â””â”€â”€ modules/
+    â”œâ”€â”€ vpc/
+    â”œâ”€â”€ security_groups/
+    â”œâ”€â”€ alb/
+    â”œâ”€â”€ ec2/
+    â”œâ”€â”€ autoscaling/
+    â”œâ”€â”€ rds/
+    â”œâ”€â”€ iam/
+    â”œâ”€â”€ cloudwatch/
+    â””â”€â”€ audit/      S3 log bucket and CloudTrail
 ```
 
-The modules contain reusable infrastructure logic.
+State is stored in S3 with versioning, server-side encryption, blocked public access, and state locking.
 
-The environment directories are used for environment-specific configuration.
+## CI/CD with GitHub Actions and OIDC
 
-The `dev` environment is the environment I deployed and tested on AWS.
+```text
+Push to main
+   -> format check, init, validate, plan   (CI role, read-only)
+   -> manual approval on the "dev" environment
+   -> terraform apply                       (deploy role)
+```
 
-The `prod` environment structure is present for future expansion.
+- GitHub authenticates to AWS with OIDC, which gives temporary credentials per run. No long-lived access keys are stored anywhere.
+- Two roles with different trust policies:
+  - **CI role:** read-only permissions plus state access. Its trust policy only accepts jobs on the `main` branch of this repository.
+  - **Deploy role:** scoped permissions to create this project's resources. Its trust policy only accepts jobs that use the `dev` GitHub environment, which requires manual approval.
+- A concurrency group stops two runs from changing the same state at once.
+- The OIDC provider and the two roles were created manually in the console as a one-time bootstrap step, not in Terraform.
 
 ---
 
-# Terraform Remote State
+## Verified results
 
-Terraform state is stored remotely in Amazon S3 instead of only on my local machine.
+Each of these was run on a deployed environment that was destroyed afterwards. The screenshots come from more than one deployment of the same stack, so resource IDs differ between images. Numbers in the Evidence column refer to the screenshots below.
 
-The state bucket has:
+| Test | What happened | Evidence |
+|---|---|---|
+| Deployment through the pipeline | The plan job ran on push, the apply job waited for approval on the `dev` environment, then succeeded after a series of IAM permission errors were fixed (see Troubleshooting) | 19 |
+| Application reachable through the load balancer | The Nginx page loaded over the load balancer's DNS name | 02 |
+| Healthy targets | Two targets healthy, one in each AZ | 03 |
+| Instance termination | After an instance was terminated, the Auto Scaling group launched a replacement (activity cause: EC2 health check, instance terminated) | 05, 06, 07 |
+| Application-level failure | Changed the health check path to one that does not exist. Both targets went unhealthy, the Auto Scaling group terminated them with the cause "ELB system health check failure" and launched replacements, and after the path was restored the targets returned to healthy | 04, 07, 08 |
+| RDS Multi-AZ failover | Forced a failover. The events show the failover started and completed within the same minute, and a standby exists in a second AZ | 09, 10 |
+| Session Manager | Connected to a private instance with no SSH key and no open port 22. Nginx was active and `/health` returned HTTP 200 from the instance | 13 |
+| Network path to the database | A TCP connection from the application instance to the RDS endpoint on port 5432 succeeded (connectivity test only) | 14 |
+| Audit logging | CloudTrail trail logging with log file validation enabled, and log files delivered to the private S3 bucket | 20 |
+| Security group chain | ALB group allows 80 and 443 from the internet, the app group allows 80 from the ALB group, and the DB group allows 5432 from the app group | 15 |
+| Managed database password | RDS shows a Secrets Manager credentials ARN, and the secret exists | 11, 12 |
 
-* Versioning enabled
-* Server-side encryption
-* Public access blocked
-* Terraform state locking enabled
+### Screenshots
 
-The backend uses Terraform's S3 state locking with a lock file.
+**Application and load balancer**
 
-This prevents multiple Terraform operations from modifying the state at the same time.
 
----
+![02 Load balancer: active, internet-facing, 2 AZs](docs/screenshots/02-alb-overview.png)
 
-# GitHub Actions CI/CD
+**Targets and Auto Scaling**
 
-I added a GitHub Actions workflow to automate Terraform checks and deployment.
+![03 Target group: two healthy targets, one per AZ](docs/screenshots/03-target-group-healthy.png)
 
-The CI stage runs:
+![04 Target group: both targets unhealthy after the health check path was changed](docs/screenshots/04-target-group-unhealthy.png)
 
-```text
-terraform fmt -check
-terraform init
-terraform validate
-terraform plan
-```
+![05 Auto Scaling group: desired 2, scaling limits 2 to 4](docs/screenshots/05-asg-overview.png)
 
-If the checks pass, the deployment stage can run.
+![06 Auto Scaling group: replacement in service, failed instance terminating](docs/screenshots/06-asg-replacement.png)
 
-The deployment job uses a separate IAM role and is protected by a GitHub environment approval.
+![07 Auto Scaling activity history: terminations and replacements](docs/screenshots/07-asg-activity-history.png)
 
-The current flow is:
+![08 Target group after recovery: two healthy targets](docs/screenshots/08-target-group-after-recovery.png)
 
-```text
-Git Push
-   |
-   v
-GitHub Actions
-   |
-   v
-Terraform Format
-   |
-   v
-Terraform Init
-   |
-   v
-Terraform Validate
-   |
-   v
-Terraform Plan
-   |
-   v
-Manual Approval
-   |
-   v
-Terraform Apply
-```
+**Database**
 
-Both the CI and deployment jobs authenticate to AWS using GitHub OIDC.
+![09 RDS events: Multi-AZ failover started and completed](docs/screenshots/09-rds-failover-events.png)
 
-No long-lived AWS access keys are stored in the repository.
+![10 RDS: primary and secondary availability zones](docs/screenshots/10-rds-multi-az-cli.png)
 
----
+![11 RDS: managed master credentials in Secrets Manager](docs/screenshots/11-rds-connectivity.png)
 
-# GitHub OIDC
+![12 Secrets Manager: RDS-managed secret](docs/screenshots/12-secrets-manager.png)
 
-Instead of creating an AWS access key and secret for GitHub Actions, I configured an AWS IAM OIDC identity provider for GitHub.
+**Access and connectivity**
 
-The workflow receives temporary credentials through OIDC.
+![13 Session Manager: Nginx running and /health returning 200](docs/screenshots/13-ssm-session-nginx-health.png)
 
-This removes the need to store permanent AWS credentials in GitHub.
+![14 Port 5432 reachable from the application instance](docs/screenshots/14-port-5432-reachable.png)
 
-The deployment role is also restricted to the GitHub environment used by the deployment workflow.
+**Security groups**
+
+![15 ALB security group](docs/screenshots/15-sg-alb.png)
+
+
+
+**Pipeline and audit logging**
+
+
+![19 Deployment approved on the dev environment](docs/screenshots/19-deployment-approved.png)
+
+![20 S3 audit log bucket with CloudTrail log files](docs/screenshots/20-s3-audit-logs.png)
+
 
 ---
 
-# Monitoring
+## Cost
 
-I configured a CloudWatch alarm for application EC2 CPU utilization.
+| Resource | Why it costs |
+|---|---|
+| NAT gateways (2) | Hourly charge each plus data processed |
+| RDS (Multi-AZ) | Hourly instance charge, roughly double single-AZ |
+| ALB | Hourly charge |
+| EC2 (2 to 4 `t3.micro`) | Hourly per instance |
+| Public IPv4 addresses | Hourly charge per address |
 
-The alarm configuration includes:
+How it is kept down:
 
-```text
-Metric:             CPUUtilization
-Threshold:          70%
-Period:             5 minutes
-Evaluation periods: 2
-```
+- The environment is destroyed after every session (`terraform destroy`), and the console is checked afterwards for leftover NAT gateways, Elastic IPs, load balancers, and RDS instances.
+- Smallest practical instance sizes, and Auto Scaling bounds of 2 to 4.
+- CloudTrail logs expire after 30 days.
+- Dev backup retention is short, and no final snapshot is taken.
 
-The Auto Scaling target and CloudWatch alarm have different purposes.
+Check the AWS Pricing Calculator for current numbers.
 
-Auto Scaling uses:
+## Design decisions: dev vs production
 
-```text
-Target CPU: 50%
-```
-
-to make scaling decisions.
-
-CloudWatch uses:
-
-```text
-CPU > 70%
-```
-
-as a monitoring and alerting condition.
+| Decision | This deployment | Production |
+|---|---|---|
+| NAT gateways | One per AZ | One per AZ |
+| RDS Multi-AZ | Enabled and tested, for the demo | Always on |
+| Backups and deletion | 1 day, no final snapshot, no deletion protection | Longer retention, final snapshot, deletion protection |
+| TLS | HTTP only | HTTPS with ACM |
+| Lifetime | Created and destroyed per session | Always on |
 
 ---
 
-# SLA, SLI and SLO
+## Security summary
 
-I also defined basic reliability targets for the application instead of describing it as "highly available" without measurable goals.
-
-## SLI — Service Level Indicators
-
-SLIs are the measurements used to understand how the service is performing.
-
-| SLI               | Measurement                     |           Target |
-| ----------------- | ------------------------------- | ---------------: |
-| Availability      | Successful application requests |          ≥ 99.9% |
-| HTTP success rate | 2xx/3xx responses               |          ≥ 99.9% |
-| Healthy targets   | ALB healthy EC2 targets         |       2 normally |
-| CPU utilization   | Average application CPU         |       Around 50% |
-| High CPU          | Sustained CPU above threshold   | Investigate >70% |
-| Recovery          | EC2 replacement after failure   |        Automated |
-
-These are engineering targets for this project and are not long-term production measurements.
-
-## SLO — Service Level Objectives
-
-The initial SLO targets are:
-
-```text
-Application availability: 99.9%
-HTTP success rate:        99.9%
-Normal healthy targets:   2
-Minimum EC2 instances:    2
-Maximum EC2 instances:    4
-Target CPU utilization:   50%
-High CPU alarm:           70%
-```
-
-A 99.9% monthly availability target allows approximately:
-
-```text
-30 days
-× 24 hours
-× 60 minutes
-= 43,200 minutes
-
-0.1% of 43,200 minutes
-= 43.2 minutes
-```
-
-So a 99.9% SLO corresponds to approximately **43 minutes of allowable unavailability per 30-day month**.
-
-This is a target, not a claim that the project has already achieved 99.9% measured availability.
-
-## SLA — Service Level Agreement
-
-There is no contractual SLA for this project because it is a portfolio project rather than a customer-facing production service.
-
-The 99.9% number is therefore an **SLO**, not a guaranteed SLA.
-
-For a real production service, availability would be calculated from actual monitoring data over time.
+- Private app and database subnets, no public IPs on servers, database not publicly accessible.
+- Security groups chained by reference, with no SSH port open.
+- IMDSv2 required, IAM instance role instead of keys, access through Session Manager.
+- Encrypted RDS storage and a managed master password in Secrets Manager.
+- OIDC for CI/CD, separate CI and deploy roles, approval gate, and exact-match trust policies tied to the repository, branch, and environment.
+- Scoped deploy permissions: IAM actions limited to one role, `iam:PassRole` limited to EC2, KMS limited to RDS and Secrets Manager.
+- CloudTrail with log file validation, delivering to a private, encrypted bucket.
+- No credentials or Terraform state in the repository.
 
 ---
 
-# Reliability and Capacity Numbers
+## Configuration
 
-Some of the main infrastructure numbers are:
+### Prerequisites
 
-```text
-VPC CIDR                 10.0.0.0/16
-Availability Zones       2
-Public subnets           2
-Private app subnets      2
-Private DB subnets       2
-NAT Gateways              2
-Minimum EC2 instances     2
-Desired EC2 instances     2
-Maximum EC2 instances     4
-CPU scaling target        50%
-CPU alarm threshold       70%
-RDS storage               20 GB
-ALB health check           /
-Health check interval     30 seconds
-Alarm period              5 minutes
-Alarm evaluations         2
-```
+- AWS account, AWS CLI, Terraform, Git, and a GitHub repository
+- Region: `ap-south-1`
 
----
+### One-time bootstrap (created manually)
 
-## Screenshots
+1. S3 bucket for Terraform state with versioning, encryption, and blocked public access. Set its name and key in `terraform/environments/dev/backend.tf`.
+2. GitHub OIDC identity provider in IAM (`token.actions.githubusercontent.com`, audience `sts.amazonaws.com`).
+3. CI role, trusting this repository's `main` branch, with read-only permissions plus state access.
+4. Deploy role, trusting this repository's `dev` environment, with the scoped deploy permissions.
+5. GitHub environment `dev` with required reviewers enabled.
+6. Repository variable `AMI_ID` (an Amazon Linux AMI available in `ap-south-1`).
+7. Role ARNs set in the workflow files. They are currently hardcoded there. An account ID is an identifier, not a credential, and moving the ARNs into repository variables is planned.
 
-### Application
+GitHub now includes the owner and repository IDs in the OIDC `sub` claim. If a role cannot be assumed, compare the token's `sub` with the trust policy first.
 
-![Application](./screenshots/Application.png)
+### Input variables
 
-### Application Load Balancer
+| Variable | Purpose | Example |
+|---|---|---|
+| `ami_id` | AMI for the launch template | `ami-xxxxxxxx` |
+| `instance_type` | EC2 size | `t3.micro` |
+| `target_cpu_utilization` | Auto Scaling CPU target | `50` |
+| `multi_az` (RDS module) | Standby in a second AZ | `true` or `false` |
 
-![ALB](./screenshots/ALB.png)
+Copy `terraform.tfvars.example` to `terraform.tfvars` for local runs. The real file is ignored by Git.
 
-### ALB Healthy Targets
+### Deploying
 
-![ALB Healthy](./screenshots/ALB-healthy.png)
+Through the pipeline: push to `main`, check the plan, then approve the `dev` deployment. The load balancer address is the `alb_dns_name` output at the end of the apply log.
 
-### Auto Scaling Group
-
-![ASG](./screenshots/ASG.png)
-
-### Auto Scaling After Recovery
-
-![ASG After Recovery](./screenshots/ASG-after-recovery.png)
-
-### Target Group After Recovery
-
-![Target Group After Recovery](./screenshots/target%20group%20after%20recovery.png)
-
-### Security Groups
-
-![ALB Security Group](./screenshots/ALB-SG.png)
-
-![Application Security Group](./screenshots/dev-app-sg.png)
-
-![Database Security Group](./screenshots/dev-db-sg.png)
-
-### RDS
-
-![RDS](./screenshots/RDS.png)
-
-### GitHub Actions
-
-![GitHub Actions](./screenshots/GitHub-Actions.png)
-
----
-
-# Running the Project
-
-## Prerequisites
-
-You need:
-
-* AWS account
-* AWS CLI
-* Terraform
-* Git
-* AWS credentials/profile with the required permissions
-
-## Initialize Terraform
+Locally, run from the environment folder, because `plan` only reads `.tf` files in the current directory:
 
 ```bash
 cd terraform/environments/dev
 terraform init
-```
-
-## Configure variables
-
-Create a local `terraform.tfvars` file using:
-
-```text
-terraform.tfvars.example
-```
-
-The actual `terraform.tfvars` file is ignored by Git.
-
-Example:
-
-```hcl
-ami_id                 = "your-ami-id"
-instance_type          = "t3.micro"
-target_cpu_utilization = 50
-```
-
-## Format
-
-```bash
-terraform fmt -recursive
-```
-
-## Validate
-
-```bash
-terraform validate
-```
-
-## Plan
-
-```bash
 terraform plan
-```
-
-## Apply
-
-```bash
 terraform apply
 ```
 
-## Destroy
-
-When the environment is no longer required:
+### Tearing down
 
 ```bash
+cd terraform/environments/dev
 terraform destroy
 ```
 
-I recommend destroying the development infrastructure when it isn't being used because NAT Gateways and RDS can generate AWS charges.
+Then confirm in the console that no NAT gateways, Elastic IPs, load balancers, RDS instances, or trails remain. The state bucket, OIDC provider, and roles are outside this Terraform and stay.
 
 ---
 
-# Current Project Status
+## Troubleshooting
 
-The development environment has been deployed and tested on AWS.
-
-Completed:
-
-* VPC and subnet architecture
-* Multi-AZ application networking
-* NAT Gateways
-* Security Groups
-* EC2 Launch Template
-* EC2 Auto Scaling
-* Application Load Balancer
-* RDS PostgreSQL
-* IAM roles
-* CloudWatch monitoring
-* S3 remote Terraform state
-* Terraform state locking
-* GitHub OIDC
-* Separate CI and deployment IAM roles
-* GitHub Actions CI
-* GitHub Actions deployment
-* Manual deployment approval
-* EC2 failure/recovery test
-* Final Terraform plan with no configuration drift
+Real issues from building and deploying this, each with symptom, diagnosis, root cause, and fix, are in [`docs/TROUBLESHOOTING.md`](docs/TROUBLESHOOTING.md). The main lesson was how tightly scoped IAM policies behave: every extra API call Terraform makes can surface as a separate `AccessDenied`, and each error names the exact action to add.
 
 ---
 
-# Production Improvements
+## Limitations
 
-The current environment is designed primarily as a development/portfolio environment.
+- The listener is HTTP only. Port 443 is open in the ALB security group, but there is no HTTPS listener or certificate yet.
+- The Nginx page does not use the database. Network connectivity to the database was verified, but no application connects to it.
+- The CloudWatch alarm has no notification action.
+- The load balancer and application security groups allow all outbound traffic. The database group defines no outbound rule.
+- The deploy role can attach policies to the EC2 role. A `iam:PolicyARN` condition is planned.
+- The OIDC provider and roles were created manually.
+- The CloudTrail trail lives in the same stack and is destroyed with it. A real account would keep it in a separate baseline stack.
+- The `prod` environment is a folder structure only. It has not been deployed or tested.
 
-Before using it for a real production workload, I would make several changes:
+## Planned
 
-* Enable RDS Multi-AZ
-* Increase RDS backup retention
-* Enable deletion protection
-* Require final database snapshots
-* Configure HTTPS using ACM
-* Add CloudWatch dashboards
-* Add more application and infrastructure alarms
-* Move application secrets to AWS Secrets Manager
-* Use a saved Terraform plan artifact between CI and deployment
-* Further restrict the deployment IAM policy based on the exact resources required
-* Add automated infrastructure testing
-* Add a dedicated production GitHub environment
-* Add stricter production deployment approvals
+- Move the application onto a small Python app that reads and writes PostgreSQL, with the password read from Secrets Manager
+- HTTPS with ACM and an HTTP-to-HTTPS redirect (needs a domain, which would also enable Route 53)
+- SNS email notifications on the CloudWatch alarm
+- Single NAT gateway variable for dev, to cut cost
+- Variable to switch the database on and off
+- Manual-trigger destroy workflow behind the approval gate
+- Security scanning in CI (`tfsec` or `checkov`)
+- `iam:PolicyARN` condition on the deploy role, and pinning GitHub Actions to commit SHAs
 
 ---
 
-# What I Learned
+## What I learned
 
-The biggest part of this project for me was understanding how the individual AWS services fit together.
-
-Some of the things I worked with were:
-
-* Designing a VPC with public and private subnet tiers
-* Using Security Groups to control application traffic
-* Keeping EC2 instances private behind an ALB
-* Using Auto Scaling for failure recovery
-* Using health checks to control ALB traffic
-* Managing infrastructure through Terraform modules
-* Managing Terraform state remotely
-* Using state locking
-* Setting up GitHub Actions for Terraform
-* Using OIDC instead of long-lived AWS credentials
-* Separating CI and deployment permissions
-* Testing infrastructure failure instead of only testing successful deployment
-* Thinking about reliability using SLI, SLO and SLA concepts
-
-The application itself is intentionally simple Nginx.
-
-The main purpose of the project is the infrastructure around the application rather than the application code.
+- How a VPC, subnet tiers, route tables, NAT, and security groups fit together, and why security groups reference each other instead of IP ranges.
+- Why the Auto Scaling health check type matters: `EC2` only notices machine failure, while `ELB` also replaces an application that stopped responding.
+- How OIDC replaces stored keys, and how trust policies restrict who can assume a role (repository, branch, environment).
+- How least-privilege policies fail in practice, and how to read an `AccessDenied` message to find the exact missing action.
+- That an infrastructure claim should be tested: I changed a health check path to prove the failure behavior, forced an RDS failover, and checked connectivity from inside the private network.
+- Cost discipline: destroy after every session and verify nothing is left running.
