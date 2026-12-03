@@ -122,19 +122,19 @@ A CloudWatch alarm fires when average CPU stays above 70% for two 5-minute perio
 
 ```text
 terraform/
-├── environments/
-│   ├── dev/        backend.tf, main.tf, variables.tf, outputs.tf, ...
-│   └── prod/       structure only, not deployed
-└── modules/
-    ├── vpc/
-    ├── security_groups/
-    ├── alb/
-    ├── ec2/
-    ├── autoscaling/
-    ├── rds/
-    ├── iam/
-    ├── cloudwatch/
-    └── audit/      S3 log bucket and CloudTrail
+â”œâ”€â”€ environments/
+â”‚   â”œâ”€â”€ dev/        backend.tf, main.tf, variables.tf, outputs.tf, ...
+â”‚   â””â”€â”€ prod/       structure only, not deployed
+â””â”€â”€ modules/
+    â”œâ”€â”€ vpc/
+    â”œâ”€â”€ security_groups/
+    â”œâ”€â”€ alb/
+    â”œâ”€â”€ ec2/
+    â”œâ”€â”€ autoscaling/
+    â”œâ”€â”€ rds/
+    â”œâ”€â”€ iam/
+    â”œâ”€â”€ cloudwatch/
+    â””â”€â”€ audit/      S3 log bucket and CloudTrail
 ```
 
 State is stored in S3 with versioning, server-side encryption, blocked public access, and state locking.
@@ -163,23 +163,22 @@ Each of these was run on a deployed environment that was destroyed afterwards. T
 
 | Test | What happened | Evidence |
 |---|---|---|
-| Deployment through the pipeline | The plan job ran on push, the apply job waited for approval on the `dev` environment, then succeeded after a series of IAM permission errors were fixed (see Troubleshooting) | 18, 19 |
-| Application reachable through the load balancer | The Nginx page loaded over the load balancer's DNS name | 01, 02 |
+| Deployment through the pipeline | The plan job ran on push, the apply job waited for approval on the `dev` environment, then succeeded after a series of IAM permission errors were fixed (see Troubleshooting) | 19 |
+| Application reachable through the load balancer | The Nginx page loaded over the load balancer's DNS name | 02 |
 | Healthy targets | Two targets healthy, one in each AZ | 03 |
 | Instance termination | After an instance was terminated, the Auto Scaling group launched a replacement (activity cause: EC2 health check, instance terminated) | 05, 06, 07 |
 | Application-level failure | Changed the health check path to one that does not exist. Both targets went unhealthy, the Auto Scaling group terminated them with the cause "ELB system health check failure" and launched replacements, and after the path was restored the targets returned to healthy | 04, 07, 08 |
 | RDS Multi-AZ failover | Forced a failover. The events show the failover started and completed within the same minute, and a standby exists in a second AZ | 09, 10 |
 | Session Manager | Connected to a private instance with no SSH key and no open port 22. Nginx was active and `/health` returned HTTP 200 from the instance | 13 |
 | Network path to the database | A TCP connection from the application instance to the RDS endpoint on port 5432 succeeded (connectivity test only) | 14 |
-| Audit logging | CloudTrail trail logging with log file validation enabled, and log files delivered to the private S3 bucket | 20, 21 |
-| Security group chain | ALB group allows 80 and 443 from the internet, the app group allows 80 from the ALB group, and the DB group allows 5432 from the app group | 15, 16, 17 |
+| Audit logging | CloudTrail trail logging with log file validation enabled, and log files delivered to the private S3 bucket | 20 |
+| Security group chain | ALB group allows 80 and 443 from the internet, the app group allows 80 from the ALB group, and the DB group allows 5432 from the app group | 15 |
 | Managed database password | RDS shows a Secrets Manager credentials ARN, and the secret exists | 11, 12 |
 
 ### Screenshots
 
 **Application and load balancer**
 
-![01 Application page through the load balancer](docs/screenshots/01-alb-page.png)
 
 ![02 Load balancer: active, internet-facing, 2 AZs](docs/screenshots/02-alb-overview.png)
 
@@ -217,19 +216,15 @@ Each of these was run on a deployed environment that was destroyed afterwards. T
 
 ![15 ALB security group](docs/screenshots/15-sg-alb.png)
 
-![16 Application security group](docs/screenshots/16-sg-app.png)
 
-![17 Database security group](docs/screenshots/17-sg-db.png)
 
 **Pipeline and audit logging**
 
-![18 Pipeline run: checks and apply succeeded](docs/screenshots/18-pipeline-run.png)
 
 ![19 Deployment approved on the dev environment](docs/screenshots/19-deployment-approved.png)
 
 ![20 S3 audit log bucket with CloudTrail log files](docs/screenshots/20-s3-audit-logs.png)
 
-![21 CloudTrail trail: logging, multi-region, log file validation enabled](docs/screenshots/21-cloudtrail-trail.png)
 
 ---
 
