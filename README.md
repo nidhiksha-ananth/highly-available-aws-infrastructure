@@ -345,7 +345,7 @@ Real issues from building and deploying this, each with symptom, diagnosis, root
 
 ## Planned
 
-- Move the application onto a small Python app that reads and writes PostgreSQL, with the password read from Secrets Manager
+- Move the application onto a small Python app that reads and writes MySQL, with the password read from Secrets Manager
 - HTTPS with ACM and an HTTP-to-HTTPS redirect (needs a domain, which would also enable Route 53)
 - SNS email notifications on the CloudWatch alarm
 - Single NAT gateway variable for dev, to cut cost
