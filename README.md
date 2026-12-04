@@ -122,19 +122,19 @@ A CloudWatch alarm fires when average CPU stays above 70% for two 5-minute perio
 
 ```text
 terraform/
-â”œâ”€â”€ environments/
-â”‚   â”œâ”€â”€ dev/        backend.tf, main.tf, variables.tf, outputs.tf, ...
-â”‚   â””â”€â”€ prod/       structure only, not deployed
-â””â”€â”€ modules/
-    â”œâ”€â”€ vpc/
-    â”œâ”€â”€ security_groups/
-    â”œâ”€â”€ alb/
-    â”œâ”€â”€ ec2/
-    â”œâ”€â”€ autoscaling/
-    â”œâ”€â”€ rds/
-    â”œâ”€â”€ iam/
-    â”œâ”€â”€ cloudwatch/
-    â””â”€â”€ audit/      S3 log bucket and CloudTrail
+├── environments/
+│   ├── dev/        backend.tf, main.tf, variables.tf, outputs.tf, ...
+│   └── prod/       structure only, not deployed
+└── modules/
+    ├── vpc/
+    ├── security_groups/
+    ├── alb/
+    ├── ec2/
+    ├── autoscaling/
+    ├── rds/
+    ├── iam/
+    ├── cloudwatch/
+    └── audit/      S3 log bucket and CloudTrail
 ```
 
 State is stored in S3 with versioning, server-side encryption, blocked public access, and state locking.
@@ -345,7 +345,7 @@ Real issues from building and deploying this, each with symptom, diagnosis, root
 
 ## Planned
 
-- Move the application onto a small Python app that reads and writes PostgreSQL, with the password read from Secrets Manager
+- Move the application onto a small Python app that reads and writes MySQL, with the password read from Secrets Manager
 - HTTPS with ACM and an HTTP-to-HTTPS redirect (needs a domain, which would also enable Route 53)
 - SNS email notifications on the CloudWatch alarm
 - Single NAT gateway variable for dev, to cut cost
